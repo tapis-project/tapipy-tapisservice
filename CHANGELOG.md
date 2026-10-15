@@ -1,6 +1,35 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+### Fixed
+Service-token and tenant-cache resilience, ported from abaco, where a token refresh that
+failed during a network event wedged the service until a human restarted it.
+- Service tokens refresh 1h before expiry (was 5s) under a lock that is non-blocking while
+  the current token is still valid; on refresh failure the service re-acquires a new token
+  pair with its password; a failed acquisition can no longer leave an empty token entry
+  behind (the new set is built locally and published in one assignment, merged with the
+  other tenants' tokens); an empty entry re-acquires on the next request instead of
+  failing every request until restart; after refresh and re-acquisition both fail, a short
+  cooldown stops every outbound call from paying two timed-out requests under the lock.
+- JWT validation: expired tokens fail fast; a decode failure reloads the tenant cache and
+  re-reads the tenant's key (it used to fetch the fresh list and throw it away); a failed
+  key refresh is a 503, not a 401 that tells clients to discard a possibly valid token;
+  optional clock-skew leeway.
+- TenantCache: construction retries with backoff instead of killing the process on a
+  tenants API blip at import; reloads are serialized, keep serving the cached list when
+  the reload fails, and are rate-limited to update_tenant_cache_timedelta, except that a
+  lookup of an unknown tenant reloads at once (concurrent misses share one reload), so a
+  tenant created moments ago is found.
+- Every outbound call made by a service client carries a requests timeout
+  (Tapis.timeout; honored by tapipy 26.4.0+, ignored by older releases).
+
+
+### Added
+- Optional config keys: `service_token_ttl_s`, `service_token_refresh_margin_s`,
+  `service_token_refresh_cooldown_s`, `jwt_leeway_seconds`, `tenants_boot_timeout_s`,
+  `service_client_timeout_s`.
+
 ## 1.9.0 - 2025-07-07
 Release. Updated tapipy and tapisservice versions, no new features.
 Better README

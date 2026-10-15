@@ -2,17 +2,31 @@ import base64
 import json
 from lib2to3.pgen2 import token
 import re
+import threading
+import time
 from Crypto.PublicKey import RSA
 from Crypto.Hash import SHA256
 import datetime
 import jwt
 from tapipy.tapis import Tapis
 
+# serializes service-token refresh across request threads; racing a (single-use) refresh token
+# is how a service ends up cached with a dead token until restart.
+_service_token_refresh_lock = threading.Lock()
+# tenant -> time.monotonic() before which refresh/re-acquisition is not retried, set when
+# both failed. Bounds how often a dead auth host is hammered (and how long request threads
+# wait on the lock) while the current token is still valid.
+_service_token_refresh_backoff_until = {}
+
 from tapisservice import errors
-from tapisservice.tenants import tenant_cache
+from tapisservice.tenants import tenant_cache, service_client_timeout
 from tapisservice.config import conf
 from tapisservice.logs import get_logger
 logger = get_logger(__name__)
+
+
+def _service_token_refresh_cooldown_s():
+    return int(conf.get('service_token_refresh_cooldown_s') or 30)
 
 
 
@@ -59,6 +73,10 @@ def get_service_tapis_client(tenant_id=None,
               tenants=tenants,
               plugins=["tapisservice"],
               is_tapis_service=True)
+    # bound every outbound call this client makes (tapipy honors Tapis.timeout from the
+    # release that added it; older tapipy ignores the attribute). Without it a hung SK or
+    # tokens backend pins the calling thread -- a gunicorn worker -- indefinitely.
+    t.timeout = service_client_timeout()
     if generate_tokens:
         logger.debug("tapis service client constructed, now getting tokens.")
         if access_token_ttl:
@@ -79,20 +97,28 @@ def get_service_tokens(self, **kwargs):
     else:
         username = kwargs['username']
     # tapis services manage a set ot tokens, one for each of the tenants for which we need to interact with.
-    self.service_tokens = {}
+    # Build the new set locally and publish it in ONE assignment at the end. This function
+    # used to clobber self.service_tokens with EMPTY placeholders at entry, so (a) a failed
+    # acquisition mid-outage left {tenant: {}} poison behind, wedging the service until
+    # restart, and (b) every other thread reading
+    # self.service_tokens during the network calls saw an empty dict.
+    _existing_tokens = dict(getattr(self, 'service_tokens', None) or {})
     # if the caller passed a tenant_id explicitly, we just use that
     if 'tenant_id' in kwargs:
-        self.service_tokens = {kwargs['tenant_id']: {}}
+        target_tenants = [kwargs['tenant_id']]
     # otherwise, we compute all the tenant's that this service could need to interact with.
     else:
         try:
-            self.service_tokens = {t: {} for t in self.tenant_cache.get_site_admin_tenants_for_service()}
+            target_tenants = list(self.tenant_cache.get_site_admin_tenants_for_service())
         except AttributeError:
             raise errors.BaseTapisError("Unable to retrieve target tenants for a service. Are you really a Tapis "
                                         "service? Did you pass in your Tenants manager instance?")
+    if not hasattr(self, 'service_tokens'):
+        self.service_tokens = {}
     if 'access_token_ttl' not in kwargs:
-        # default to a 24 hour access token -
-        access_token_ttl = 86400
+        # default to a 24 hour access token; service_token_ttl_s in the service config overrides
+        # (e.g. to exercise the refresh/re-acquisition machinery with short-lived tokens).
+        access_token_ttl = int(conf.get('service_token_ttl_s') or 86400)
     else:
         access_token_ttl = kwargs['access_token_ttl']
     if 'refresh_token_ttl' not in kwargs:
@@ -100,7 +126,8 @@ def get_service_tokens(self, **kwargs):
         refresh_token_ttl = 3153600000
     else:
         refresh_token_ttl = kwargs['refresh_token_ttl']
-    for tenant_id in self.service_tokens.keys():
+    new_tokens = {}
+    for tenant_id in target_tenants:
         logger.debug(f"attempting to generate token for tenant {tenant_id}")
         try:
             target_site_id = self.tenant_cache.get_tenant_config(tenant_id=tenant_id).site_id
@@ -116,17 +143,24 @@ def get_service_tokens(self, **kwargs):
                                               target_site_id=target_site_id,
                                               _tapis_set_x_headers_from_service=True)
         except Exception as e:
+            # nothing has been published yet: self.service_tokens is exactly what it was,
+            # so a failed acquisition never leaves the client with LESS than it started with.
+            req = getattr(e, 'request', None)
             raise errors.BaseTapisError(f"Could not generate service tokens for service: {username};\n"
                                            f"exception: {e};\n"
                                            f"function args:\n"
                                            f"token_username: {self.username};\n "
                                            f"account_type: {self.account_type};\n "
                                            f"target_site_id: {target_site_id};\n "
-                                           f"request url: {e.request.url}; \n "
-                                           f"headers: {e.request.headers}")
+                                           f"request url: {getattr(req, 'url', None)}; \n "
+                                           f"headers: {getattr(req, 'headers', None)}")
         logger.debug(f"generate token for tenant {tenant_id} successfully.")
-        self.service_tokens[tenant_id] = {'access_token': self.add_claims_to_token(tokens.access_token),
-                                          'refresh_token': tokens.refresh_token}
+        new_tokens[tenant_id] = {'access_token': self.add_claims_to_token(tokens.access_token),
+                                 'refresh_token': tokens.refresh_token}
+    # single-tenant acquisition must not drop other tenants' tokens: merge, then publish.
+    merged = {t: tok for t, tok in _existing_tokens.items() if tok}
+    merged.update(new_tokens)
+    self.service_tokens = merged
 
 
 def refresh_service_tokens(self, tenant_id):
@@ -250,9 +284,14 @@ def preprocess_service_request(operation, prepared_request, **kwargs):
     # the tenant_id for the request could be a user tenant (e.g., "tacc" or "dev") but the
     # service tokens are stored by admin tenant, so we need to get the admin tenant for the
     # owning site of the tenant.
+    request_site_admin_tenant_id = None
     for tn in operation.tapis_client.tenant_cache.tenants.values(): # tenant_cache is a dict
         if tn.site.site_id == site_id:
             request_site_admin_tenant_id = tn.site.site_admin_tenant_id
+    if request_site_admin_tenant_id is None:
+        # previously this fell through to an UnboundLocalError on every outbound call
+        raise errors.BaseTapisError(f"Could not compute the site admin tenant for site {site_id}; "
+                                    f"the tenant cache may be empty or stale.")
     logger.debug(f"site admin tenant for the request: {request_site_admin_tenant_id}")
     # service_tokens may be defined but still be empty dictionaries... this __call__ could be to get
     # the service's first set of tokens.
@@ -288,28 +327,108 @@ def preprocess_service_request(operation, prepared_request, **kwargs):
         logger.debug("checking to see if we need to refresh the service token...")
         try:
             time_remaining = access_token.expires_in()
-            # if the access token is about to expire, try to use refresh, unless this is a call to
-                # refresh (otherwise this would never terminate!)
-            if datetime.timedelta(seconds=5) > time_remaining:
+            # refresh well before expiry (default 1 hour; service_token_refresh_margin_s in the service
+            # config overrides) so a transient refresh failure gets many retry opportunities before
+            # the token actually dies. the old margin was 5 seconds, which meant one bad window at
+            # hour 24 could kill the service.
+            refresh_margin = datetime.timedelta(seconds=int(conf.get('service_token_refresh_margin_s') or 3600))
+            if refresh_margin > time_remaining:
                 if (operation.resource_name == 'tokens' and operation.operation_id == 'refresh_token')\
                         or (operation.resource_name == 'authenticator' and operation.operation_id == 'create_token'):
                     pass
                 else:
-                    logger.info("service tokens expired, attempting to refresh service tokens.")
-                    access_token = operation.tapis_client.refresh_service_tokens(tenant_id=request_site_admin_tenant_id)
-                    logger.info("service tokens refreshed successfully.")
+                    expired = time_remaining <= datetime.timedelta(0)
+                    # Inside the margin the current token is still valid, so a thread that finds
+                    # another refresh in progress just uses it (non-blocking acquire); only an
+                    # already-expired token is worth waiting for. Refresh used to hold the lock
+                    # across two network calls (up to ~70s with tapipy timeouts), so during an
+                    # auth outage every outbound call queued behind it, one at a time.
+                    if expired:
+                        acquired = _service_token_refresh_lock.acquire(timeout=30)
+                    else:
+                        acquired = _service_token_refresh_lock.acquire(blocking=False)
+                    if acquired:
+                        try:
+                            now = time.monotonic()
+                            backoff_until = _service_token_refresh_backoff_until.get(request_site_admin_tenant_id, 0)
+                            # another thread may have already refreshed while we waited for the lock
+                            current = operation.tapis_client.service_tokens[request_site_admin_tenant_id]['access_token']
+                            if refresh_margin <= current.expires_in():
+                                access_token = current
+                            elif now < backoff_until and not expired:
+                                # a refresh AND a re-acquisition just failed; do not make the next
+                                # N seconds of requests each pay two timed-out calls for nothing.
+                                logger.warning(f"service-token refresh for {request_site_admin_tenant_id} is in cooldown "
+                                               f"for another {backoff_until - now:.0f}s after a failure; using the current token.")
+                                access_token = current
+                            else:
+                                logger.info("service token near expiry; attempting to refresh service tokens.")
+                                try:
+                                    try:
+                                        access_token = operation.tapis_client.refresh_service_tokens(tenant_id=request_site_admin_tenant_id)
+                                        logger.info("service tokens refreshed successfully.")
+                                    except Exception as e:
+                                        # the stored refresh token may be dead (e.g., rotated but the response
+                                        # was lost). fall back to acquiring a brand-new token pair with the
+                                        # service password -- the difference between a blip and a permanent
+                                        # outage. get_tokens (get_service_tokens, bound in tapisservice/__init__.py)
+                                        # merges into the existing dict, so other tenants' tokens survive.
+                                        logger.error(f"Service-token refresh failed; attempting full re-acquisition. exception: {e}")
+                                        operation.tapis_client.get_tokens(tenant_id=request_site_admin_tenant_id)
+                                        access_token = operation.tapis_client.service_tokens[request_site_admin_tenant_id]['access_token']
+                                        logger.info("service tokens re-acquired successfully after failed refresh.")
+                                    _service_token_refresh_backoff_until.pop(request_site_admin_tenant_id, None)
+                                except Exception:
+                                    _service_token_refresh_backoff_until[request_site_admin_tenant_id] = \
+                                        time.monotonic() + _service_token_refresh_cooldown_s()
+                                    raise
+                        finally:
+                            _service_token_refresh_lock.release()
+                    else:
+                        logger.debug("another thread is refreshing the service token; using the current one.")
                     prepared_request.headers['X-Tapis-Token']= access_token.access_token
                     # also remove the basic auth header; we shouldn't send both
                     prepared_request.headers.pop('Authorization', None)
         except Exception as e:
-            # if we couldn't refresh the token for whatever reason, we will still try the request...
-            logger.error(f"Got an exception trying to refresh the service token; will proceed with trying the request. exception: {e}")
+            # both refresh and re-acquisition failed; proceed with the existing token (still valid
+            # while inside the refresh margin). every subsequent request retries the whole ladder.
+            logger.error(f"Could not refresh or re-acquire the service token; will proceed with the existing token. exception: {e}")
     else:
         # not having a token is not an issue if this is a request to generate a token --
         if '/v3/tokens' not in prepared_request.url:
             logger.warning(f"Not able to set the access token; service token keys: {operation.tapis_client.service_tokens.keys()}")
-            if request_site_admin_tenant_id in operation.tapis_client.service_tokens.keys():
-                logger.warning(f"key existed; value: {operation.tapis_client.service_tokens[request_site_admin_tenant_id]}")
+            # SELF-HEAL: an empty/poisoned entry used to be a dead end -- the whole
+            # refresh/re-acquire ladder lives in the have-a-token branch, so the
+            # service stayed wedged (500s) until a human restarted it. Re-acquire
+            # under the same lock; every request retries until the auth host is back,
+            # except during the post-failure cooldown, when requests fail fast instead
+            # of queueing behind a lock holder waiting on a dead auth host.
+            try:
+                now = time.monotonic()
+                backoff_until = _service_token_refresh_backoff_until.get(request_site_admin_tenant_id, 0)
+                if now < backoff_until:
+                    logger.warning(f"service token for {request_site_admin_tenant_id} is missing and re-acquisition is "
+                                   f"in cooldown for another {backoff_until - now:.0f}s; request proceeds without a token.")
+                    entry = {}
+                else:
+                    with _service_token_refresh_lock:
+                        entry = operation.tapis_client.service_tokens.get(request_site_admin_tenant_id) or {}
+                        if 'access_token' not in entry:
+                            logger.error(f"service token entry for {request_site_admin_tenant_id} is empty; "
+                                         f"attempting full re-acquisition (self-heal).")
+                            try:
+                                operation.tapis_client.get_tokens(tenant_id=request_site_admin_tenant_id)
+                            except Exception:
+                                _service_token_refresh_backoff_until[request_site_admin_tenant_id] = \
+                                    time.monotonic() + _service_token_refresh_cooldown_s()
+                                raise
+                            entry = operation.tapis_client.service_tokens.get(request_site_admin_tenant_id) or {}
+                if 'access_token' in entry:
+                    prepared_request.headers['X-Tapis-Token'] = entry['access_token'].access_token
+                    prepared_request.headers.pop('Authorization', None)
+                    logger.info(f"self-heal succeeded; token restored for {request_site_admin_tenant_id}.")
+            except Exception as e:
+                logger.error(f"self-heal re-acquisition failed; request proceeds without a token. e: {e}")
     logger.debug("returning from preprocess_service_request")
             
 
@@ -530,6 +649,8 @@ def validate_token(token, tenant_cache=tenant_cache, expected_aud=[]):
                                          "tenant_id.")
     if not public_key_str:
         raise errors.AuthenticationError("Could not find the public key for the tenant_id associated with the tenant.")
+    # allow a small configurable clock skew between systems; default remains strict (0).
+    jwt_leeway = conf.get('jwt_leeway_seconds', 0)
     # check signature and decode
     tries = 0
     while tries < 2:
@@ -540,19 +661,39 @@ def validate_token(token, tenant_cache=tenant_cache, expected_aud=[]):
             # oidc clients generally want aud==client_id. expected_aud allows us to configure validation
             # by default this implementation rejects all aud, set expected to change that
             if "*" in expected_aud:
-                claims = jwt.decode(token, public_key_str, algorithms=["RS256"], options={"verify_aud": False})
+                claims = jwt.decode(token, public_key_str, algorithms=["RS256"], options={"verify_aud": False}, leeway=jwt_leeway)
             elif expected_aud:
-                claims = jwt.decode(token, public_key_str, algorithms=["RS256"], audience=expected_aud)
+                claims = jwt.decode(token, public_key_str, algorithms=["RS256"], audience=expected_aud, leeway=jwt_leeway)
             else:
-                claims = jwt.decode(token, public_key_str, algorithms=["RS256"])
+                claims = jwt.decode(token, public_key_str, algorithms=["RS256"], leeway=jwt_leeway)
 
+        except jwt.exceptions.ExpiredSignatureError as e:
+            # token signature has expired; no point refreshing the tenant cache, fail immediately.
+            logger.debug(f"Got exception trying to decode token; token has expired. exception: {e}")
+            raise errors.AuthenticationError("Tapis token has expired.")
         except Exception as e:
             # if we get an exception decoding it could be that the tenant's public key has changed (i.e., that
             # the public key in out tenant_cache is stale. if we haven't updated the tenant_cache in the last
             # update_tenant_cache_timedelta then go ahead and update and try the decode again.
             if ( (datetime.datetime.now() > tenant_cache.last_tenants_cache_update + tenant_cache.update_tenant_cache_timedelta)
                     and tries == 1):
-                tenant_cache.get_tenants()
+                try:
+                    # reload_tenants() stores the fresh list; get_tenants() only RETURNED it,
+                    # so the re-read below kept finding the stale key after a rotation.
+                    # raise_errors: a failed reload must reach the 503 below, not fall
+                    # through to a retry with the same stale key and a 401.
+                    tenant_cache.reload_tenants(raise_errors=True)
+                    # update key reference in case the tenant key rotated.
+                    token_tenant = tenant_cache.get_tenant_config(tenant_id=token_tenant_id)
+                    if hasattr(token_tenant, 'public_key') and token_tenant.public_key:
+                        public_key_str = token_tenant.public_key
+                except Exception as refresh_err:
+                    logger.error(f"Unable to refresh tenant cache while validating token signature. "
+                                 f"original decode exception: {e}; refresh exception: {refresh_err}")
+                    # 503, not 401: the token may well be valid; it is our side that cannot check it,
+                    # and a 401 tells clients to throw a good token away.
+                    raise errors.BaseTapisError("Unable to validate Tapis token right now; the tenants "
+                                                "service could not be reached to refresh signing keys.", 503)
                 continue
             # otherwise, we were using a recent public key, so just fail out.
             logger.debug(f"Got exception trying to decode token; exception: {e}")

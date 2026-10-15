@@ -1,9 +1,25 @@
 import datetime
+import threading
+import time
+
 from tapipy.tapis import Tapis, TapisResult
 from tapisservice.config import conf
 from tapisservice import errors
 from tapisservice.logs import get_logger
 logger = get_logger(__name__)
+
+
+def service_client_timeout():
+    """requests timeout for the outbound Tapis calls a service makes: a float, or a
+    (connect, read) pair in seconds. service_client_timeout_s in the service config may be
+    a number or a [connect, read] list; the default is (5, 30). tapipy honors Tapis.timeout
+    from the release that added it; older tapipy ignores the attribute."""
+    t = conf.get('service_client_timeout_s')
+    if t is None:
+        return (5, 30)
+    if isinstance(t, (list, tuple)):
+        return tuple(float(x) for x in t)
+    return float(t)
 
 
 class TenantCache(object):
@@ -18,7 +34,28 @@ class TenantCache(object):
         # the configuration -- it only refreshes when it encoutners a tenant it does not recognize or it fails
         # to validate the signature of an access token
         self.update_tenant_cache_timedelta = datetime.timedelta(seconds=90)
-        self.tenants = self.get_tenants()
+        # serializes reloads across request threads (see reload_tenants)
+        self._reload_lock = threading.Lock()
+        self.tenants = self._get_tenants_with_retry()
+
+    def _get_tenants_with_retry(self):
+        """get_tenants() with exponential backoff, bounded by tenants_boot_timeout_s (default
+        300s). TenantCache() runs at import time in every service, so a tenants API blip
+        during a (re)start used to be fatal to the whole process -- and with workers being
+        recycled (e.g. gunicorn --max-requests) that turned a short outage into a crash
+        loop."""
+        deadline = time.monotonic() + float(conf.get('tenants_boot_timeout_s') or 300)
+        backoff = 2
+        while True:
+            try:
+                return self.get_tenants()
+            except Exception as e:
+                if time.monotonic() > deadline:
+                    raise
+                logger.error(f"could not load the tenants list ({type(e).__name__}): {e}; "
+                             f"retrying in {backoff}s")
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
 
     def extend_tenant(self, t):
         """
@@ -57,6 +94,7 @@ class TenantCache(object):
             # API even _before_ the SK is started up. If we pass a JWT, the Tenants will try to validate it as part of
             # handling our request, and this validation will fail if SK is not available.
             t = Tapis(base_url=conf.primary_site_admin_tenant_base_url)
+            t.timeout = service_client_timeout()
             try:
                 self.last_tenants_cache_update = datetime.datetime.now()
                 tenants = t.tenants.list_tenants()
@@ -126,8 +164,34 @@ class TenantCache(object):
                     break
         return result
 
-    def reload_tenants(self):
-        self.tenants = self.get_tenants()
+    def reload_tenants(self, stale_before=None, raise_errors=False):
+        """Refresh the tenant list: at most once per update_tenant_cache_timedelta,
+        serialized across threads, and never discarding a working cache -- if the
+        tenants API is unreachable the current tenants stay in place and the failure is
+        logged, so callers see a stale-but-valid cache instead of a 500 on every request
+        that happens to miss. stale_before: instead of the 90s throttle, reload unless a
+        reload already started at/after this time (coalesces concurrent misses; another
+        thread's fresh load is reused). raise_errors: re-raise a failed reload even when
+        a cache exists (callers that must tell "could not check" from "checked").
+        Returns True when a reload was performed."""
+        with self._reload_lock:
+            last = getattr(self, 'last_tenants_cache_update', None)
+            if stale_before is not None:
+                if last and last >= stale_before:
+                    logger.debug("tenant cache reloaded by another request since this miss; reusing it.")
+                    return False
+            elif last and datetime.datetime.now() < last + self.update_tenant_cache_timedelta:
+                logger.debug("tenant cache reloaded recently; skipping.")
+                return False
+            try:
+                self.tenants = self.get_tenants()
+                return True
+            except Exception as e:
+                if raise_errors or not getattr(self, 'tenants', None):
+                    raise
+                logger.error(f"tenant cache reload failed; serving the cached tenants "
+                             f"({type(e).__name__}): {e}")
+                return False
 
     def get_tenant_config(self, tenant_id=None, url=None):
         """
@@ -137,6 +201,7 @@ class TenantCache(object):
         :param url: (str) The URL to use to match.
         :return:
         """
+        miss_at = datetime.datetime.now()
         def find_tenant_from_id():
             logger.debug(f"top of find_tenant_from_id for tenant_id: {tenant_id}")
             # tenants is a dict
@@ -181,7 +246,10 @@ class TenantCache(object):
             return t
         # try one reload and then give up -
         logger.debug(f"did not find tenant; going to reload tenants.")
-        self.reload_tenants()
+        # not the 90s refresh throttle: an unknown tenant is exactly when fresh data is needed
+        # (a tenant created moments ago would otherwise be rejected for up to 90s). Concurrent
+        # misses coalesce: if another thread reloaded after we started looking, reuse that.
+        self.reload_tenants(stale_before=miss_at)
         if tenant_id:
             t = find_tenant_from_id()
         elif url:
