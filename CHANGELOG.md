@@ -1,6 +1,9 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## 26Q4
+Update to Python 3.12
+
 ## 1.9.0 - 2025-07-07
 Release. Updated tapipy and tapisservice versions, no new features.
 Better README

@@ -1,6 +1,6 @@
 # image: tapis/flaskbase
 # Base image for building Tapis API services in Python/flask
-FROM python:3.8
+FROM python:3.12
 
 RUN useradd tapis -u 4872
 ADD requirements-flask.txt /home/tapis/tapisservice-requirements.txt
