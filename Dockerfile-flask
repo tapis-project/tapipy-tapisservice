@@ -23,8 +23,9 @@ ENV FLASK_APP=service/api.py
 
 WORKDIR /home/tapis
 
-# TODO -- add/remove this line to work with a local install of tapisservice
-# COPY tapisservice /usr/local/lib/python3.7/site-packages/tapisservice
+# Overlay this repo's tapisservice on top of the PyPI 1.9.0 install above. Needed until a release includes the
+# Python 3.12 fixes (Spec.from_file in tapisflask/utils.py). Remove once tapisservice is released and pinned.
+COPY tapisservice /usr/local/lib/python3.12/site-packages/tapisservice
 
 COPY flask_service_entry.sh /home/tapis/entry.sh
 RUN chmod +x /home/tapis/entry.sh
