@@ -18,7 +18,11 @@ TAG = conf.version
 
 spec_path = os.environ.get("TAPIS_API_SPEC_PATH", '/home/tapis/service/resources/openapi_v3.yml')
 try:
-    spec = Spec.from_file_path(spec_path)
+    # Spec.from_file_path() is broken on Python 3.12 with the jsonschema-spec 0.1.x line that openapi-core 0.16
+    # requires ("'_io.BufferedReader' object has no attribute 'decode'"), so open the file ourselves.
+    # Equivalent for our specs: none use external $refs.
+    with open(spec_path, 'r') as spec_file:
+        spec = Spec.from_file(spec_file)
     ## If service uses `openapi_request_validator.validate` with a request object the validation
     ## will ensure the request.url is in spec servers stanza. Users can request NO_VALIDATION to
     ## remove the stanza and thus validation. Or they can set an expected server to use.
