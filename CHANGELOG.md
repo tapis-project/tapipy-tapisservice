@@ -1,7 +1,7 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 26Q4.0
 ### Fixed
 Service-token and tenant-cache resilience, ported from abaco, where a token refresh that
 failed during a network event wedged the service until a human restarted it.
@@ -48,6 +48,8 @@ failed during a network event wedged the service until a human restarted it.
   `uv.lock`, `make build` / `make publish` (`UV_PUBLISH_TOKEN`). `make test-local` runs
   the tests with `../tapipy` bind-mounted over the installed tapipy.
 - Nix dev shell provides uv (`UV_PYTHON`, no uv-managed Python downloads).
+- Version is 26.4.0 (was 1.9.0), matching tapipy's quarterly versioning; flaskbase
+  installs tapisservice 26.4.0.
 
 ### Removed
 - `poetry.lock`, the Poetry build backend, and `requirements-test.txt` (unused).

@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y vim
 
 # Install requirements, then tapisservice (pulls in tapipy) from PyPI. An empty
 # TAPISSERVICE_VERSION skips it: make build-flask-local installs local source on top.
-ARG TAPISSERVICE_VERSION=1.9.0
+ARG TAPISSERVICE_VERSION=26.4.0
 RUN pip install -U --no-cache-dir pip && \
     pip install --no-cache-dir -r /home/tapis/tapisservice-requirements.txt && \
     if [ -n "$TAPISSERVICE_VERSION" ]; then \

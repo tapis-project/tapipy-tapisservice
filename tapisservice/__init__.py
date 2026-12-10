@@ -1,4 +1,4 @@
-__version__ = '1.9.0'
+__version__ = '26.4.0'
 
 def on_tapis_client_instantiation(client, **kwargs):
     """
