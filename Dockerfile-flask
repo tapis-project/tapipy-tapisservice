@@ -1,6 +1,6 @@
 # image: tapis/flaskbase
 # Base image for building Tapis API services in Python/flask
-FROM python:3.8
+FROM python:3.12
 
 RUN useradd tapis -u 4872
 ADD requirements-flask.txt /home/tapis/tapisservice-requirements.txt
@@ -8,9 +8,14 @@ ADD requirements-flask.txt /home/tapis/tapisservice-requirements.txt
 # TODO -- eventually remove this
 RUN apt-get update && apt-get install -y vim
 
-# Install requirements and tapipy/tapisservice(inside of requirements.txt) packages.
+# Install requirements, then tapisservice (pulls in tapipy) from PyPI. An empty
+# TAPISSERVICE_VERSION skips it: make build-flask-local installs local source on top.
+ARG TAPISSERVICE_VERSION=1.9.0
 RUN pip install -U --no-cache-dir pip && \
-    pip install --no-cache-dir -r /home/tapis/tapisservice-requirements.txt
+    pip install --no-cache-dir -r /home/tapis/tapisservice-requirements.txt && \
+    if [ -n "$TAPISSERVICE_VERSION" ]; then \
+        pip install --no-cache-dir "tapisservice==$TAPISSERVICE_VERSION"; \
+    fi
 
 # Set flask defaults and envs.
 # set default worker class, workers, and threads for gunicorn
@@ -23,8 +28,7 @@ ENV FLASK_APP=service/api.py
 
 WORKDIR /home/tapis
 
-# TODO -- add/remove this line to work with a local install of tapisservice
-# COPY tapisservice /usr/local/lib/python3.7/site-packages/tapisservice
+# Local tapipy/tapisservice source: make build-flask-local (Dockerfile-flask-local).
 
 COPY flask_service_entry.sh /home/tapis/entry.sh
 RUN chmod +x /home/tapis/entry.sh

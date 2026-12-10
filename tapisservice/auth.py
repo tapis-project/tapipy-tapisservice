@@ -1,6 +1,5 @@
 import base64
 import json
-from lib2to3.pgen2 import token
 import re
 import threading
 import time

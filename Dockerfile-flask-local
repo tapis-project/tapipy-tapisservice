@@ -1,0 +1,6 @@
+# image: tapis/flaskbase:latest = flaskbase deps (no PyPI tapis packages) + local tapipy + tapisservice source.
+# Build: make build-flask-local   (needs --build-context tapipy=../tapipy)
+FROM tapis/flaskbase:base
+COPY --from=tapipy . /tmp/tapipy
+COPY . /tmp/tapisservice
+RUN pip install --no-cache-dir /tmp/tapipy /tmp/tapisservice && rm -rf /tmp/tapipy /tmp/tapisservice

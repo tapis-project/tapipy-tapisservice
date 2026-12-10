@@ -3,7 +3,7 @@
 
 ## There's no ci for this as it's not used. Pods Service manually pip installs tapipy/tapisservice.
 
-FROM python:3.10
+FROM python:3.12
 
 RUN useradd tapis -u 4872
 ADD requirements-fastapi.txt /home/tapis/tapisservice-requirements.txt

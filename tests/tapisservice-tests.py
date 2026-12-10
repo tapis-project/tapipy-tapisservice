@@ -252,7 +252,7 @@ def test_user_in_role_user_list(client):
     assert 'tenants' in users.names
 
 def test_revoke_user_from_role(client):
-    result = client.sk.revokeUserRole(tenant='admin', roleName='pysdk_test_role', user='tenants',
+    result = client.sk.revokeRole(tenant='admin', roleName='pysdk_test_role', user='tenants',
                                       _tapis_set_x_headers_from_service=True)
     assert hasattr(result, 'changes')
     assert result.changes == 1

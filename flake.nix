@@ -20,7 +20,7 @@
         ]);
         commonPackages = [
           tapipyPython
-          pkgs.poetry
+          pkgs.uv
           pkgs.gnugrep
           pkgs.xdg-utils
           pkgs.which
@@ -37,10 +37,10 @@
           # if input $1 is version or --version, show npm and node version
           if [[ "$1" == "version" || "$1" == "--version" ]]; then
             PYTHON_VERSION=$(python --version)
-            POETRY_VERSION=$(poetry --version)
+            UV_VERSION=$(uv --version)
             NIX_VERSION=$(nix --version)
             echo -e "Python: $PYTHON_VERSION"
-            echo -e "Poetry: $POETRY_VERSION"
+            echo -e "uv: $UV_VERSION"
             echo -e "Nix: $NIX_VERSION"
           fi
 
@@ -50,7 +50,6 @@
             echo "Docker: $(docker -v)"
           fi
 
-          #poetry env use $(which python)
 
           
 
@@ -60,15 +59,13 @@
             - make install: Install the Python package
             - make test: Run tests (in Docker) (must place password in config-dev-develop.json)
           
-          Available Python poetry commands:
-          ==========================
-            - poetry install: Install dependencies
-            - poetry update: Update dependencies
-            - poetry env list: List poetry environments
-            - poetry env info: Show poetry environment info
-            - poetry run <sh>: Run command in poetry environment
-            - poetry build: Build the package
-            - poetry publish --username=__token__ --password=pypi-TOKEN: Publish the package
+          Available uv / make commands:
+          ============================
+            - uv lock / uv sync: resolve + create .venv (python from nix, see UV_PYTHON)
+            - make build / make test: uv build / docker tests (tapipy from PyPI)
+            - make test-local: docker tests with ../tapipy bind-mounted (TAPIPY_DIR=...)
+            - Local editable tapipy in .venv: uncomment [tool.uv.sources] in pyproject.toml
+            - UV_PUBLISH_TOKEN=pypi-... make publish-test / make publish
           
           Common commands:
           ==========================
@@ -85,6 +82,10 @@
             packages = commonPackages ++ [
               tapisWelcome
             ];
+            env = {
+              UV_PYTHON = "${python}/bin/python3";
+              UV_PYTHON_DOWNLOADS = "never";
+            };
             shellHook = ''
               welcome version
             '';

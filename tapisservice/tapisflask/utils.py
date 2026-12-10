@@ -1,5 +1,6 @@
 import os
 import traceback
+from pathlib import Path
 
 # import flask.ext.restful.reqparse as reqparse
 from flask import jsonify, request
@@ -18,7 +19,10 @@ TAG = conf.version
 
 spec_path = os.environ.get("TAPIS_API_SPEC_PATH", '/home/tapis/service/resources/openapi_v3.yml')
 try:
-    spec = Spec.from_file_path(spec_path)
+    # Not Spec.from_file_path: jsonschema_spec 0.1.x opens it via urlopen and
+    # fails an isinstance(SupportsRead) Protocol check on Python 3.12+.
+    with open(spec_path, 'r') as f:
+        spec = Spec.from_dict(yaml.safe_load(f), spec_url=Path(spec_path).absolute().as_uri())
     ## If service uses `openapi_request_validator.validate` with a request object the validation
     ## will ensure the request.url is in spec servers stanza. Users can request NO_VALIDATION to
     ## remove the stanza and thus validation. Or they can set an expected server to use.

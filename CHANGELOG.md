@@ -23,12 +23,34 @@ failed during a network event wedged the service until a human restarted it.
   tenant created moments ago is found.
 - Every outbound call made by a service client carries a requests timeout
   (Tapis.timeout; honored by tapipy 26.4.0+, ignored by older releases).
-
+- Python 3.12: flask services failed to load their own spec (`TAPIS_API_SPEC_PATH`):
+  openapi_core 0.16's `Spec.from_file_path` (jsonschema_spec 0.1.x) fails an
+  `isinstance(SupportsRead)` Protocol check. Now `yaml.safe_load` + `Spec.from_dict`.
+- Removed an unused `lib2to3` import from `auth.py` (the module is gone in Python 3.13).
+- Tests: SK `revokeUserRole` -> `revokeRole`, matching the current SK spec.
 
 ### Added
 - Optional config keys: `service_token_ttl_s`, `service_token_refresh_margin_s`,
   `service_token_refresh_cooldown_s`, `jwt_leeway_seconds`, `tenants_boot_timeout_s`,
   `service_client_timeout_s`.
+
+### Changed
+- Python 3.12 images: `Dockerfile-flask` (tapis/flaskbase), `Dockerfile-tests` and
+  `Dockerfile-fastapi` now build on `python:3.12`. `requires-python` is `>=3.9`.
+- flaskbase requirements for 3.12: psycopg2 2.9.10, Flask-RESTful 0.3.10, pycryptodome
+  replaces pycrypto, `setuptools<81` (Flask 1.x finds `flask db` through pkg_resources),
+  `jsonschema<4.18` (same cap as tapipy).
+- flaskbase installs tapisservice from PyPI through the `TAPISSERVICE_VERSION` build arg
+  instead of requirements-flask.txt. `make build-flask-local` builds
+  `tapis/flaskbase:latest` from local `../tapipy` + this repo, so services can be tested
+  against unreleased code.
+- Packaging moved from Poetry to uv + hatchling: PEP 621 `[project]` metadata,
+  `uv.lock`, `make build` / `make publish` (`UV_PUBLISH_TOKEN`). `make test-local` runs
+  the tests with `../tapipy` bind-mounted over the installed tapipy.
+- Nix dev shell provides uv (`UV_PYTHON`, no uv-managed Python downloads).
+
+### Removed
+- `poetry.lock`, the Poetry build backend, and `requirements-test.txt` (unused).
 
 ## 1.9.0 - 2025-07-07
 Release. Updated tapipy and tapisservice versions, no new features.
